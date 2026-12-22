@@ -461,6 +461,8 @@ def run_claude(cmd, stdin, cwd, timeout, on_text=None):
             proc.kill()
             proc.wait()
         proc.stdout.close()
+        if not helpers[1].is_alive():
+            proc.stderr.close()
     if expired.is_set():
         raise subprocess.TimeoutExpired(cmd[0], timeout)
     return code, "".join(lines), "".join(errors)
