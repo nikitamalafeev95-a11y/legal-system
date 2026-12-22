@@ -25,5 +25,6 @@
   "claude_path": "",
   "image_mode": "direct",
   "script_step": 1,
-  "off_script": false
+  "off_script": false,
+  "profile": "1c"
 }

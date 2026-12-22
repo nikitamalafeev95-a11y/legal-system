@@ -27,6 +27,11 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(advice, "Причина: период закрыт.\nНажмите OK.")
         self.assertEqual(scr, "ошибка проведения")
 
+    def test_parse_answer_keeps_code_indent(self):
+        text = "def f():\n    return 1\n\nГотово.\n\nЭКРАН: код"
+        self.assertEqual(hint.parse_answer(text, True),
+                         ("def f():\n    return 1\n\nГотово.", "код"))
+
     def test_parse_answer_without_service_line(self):
         self.assertEqual(hint.parse_answer("Нажмите OK."), ("Нажмите OK.", ""))
 
@@ -165,7 +170,7 @@ class CoreTest(unittest.TestCase):
 
     def test_prompt_with_speech(self):
         p = hint.build_prompt("т", [], "", speech="не проводится документ")
-        self.assertIn("Расшифровка записи со встречи", p)
+        self.assertIn("Расшифровка записи звука", p)
         self.assertIn("не проводится документ", p)
         self.assertIn("приложенном снимке", p)
 
@@ -202,6 +207,21 @@ class CoreTest(unittest.TestCase):
         for key in ("shot_width", "model", "history_pairs", "key_capture",
                     "key_ask", "key_voice", "timeout_sec"):
             self.assertIn(key, hint.DEFAULTS)
+
+    def test_general_profile(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "s.txt"
+            hint.write_system(path, "direct", general=True)
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("личный помощник", text)
+            self.assertNotIn("СПРАВОЧНИК ВНЕДРЕНЦА", text)
+            hint.write_system(path, "direct")
+            self.assertIn("СПРАВОЧНИК ВНЕДРЕНЦА", path.read_text(encoding="utf-8"))
+        p = hint.build_prompt("", [], "как?", general=True)
+        self.assertNotIn("Задача клиента", p)
+        self.assertIn("Вопрос пользователя к снимку: как?", p)
+        self.assertIn("учу SQL", hint.build_prompt("учу SQL", [], "", general=True))
 
     def test_child_env_has_no_api_key(self):
         import os

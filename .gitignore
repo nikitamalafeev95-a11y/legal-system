@@ -2,3 +2,4 @@ hint.log
 __pycache__/
 *.pyc
 script.txt
+task_general.txt

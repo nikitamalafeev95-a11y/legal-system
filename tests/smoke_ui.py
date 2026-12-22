@@ -6,7 +6,7 @@
 Программа копируется во временную папку, ответы Claude и распознавание речи
 подменяются заглушками. Проверяются: снимок, повтор снимка, вопрос со снимком
 и без, пункты скрипта, "Вне скрипта", листание подсказок, смена модели,
-голосовая клавиша (удержание и короткое нажатие), разовый поиск, "Новая сессия".
+голосовая клавиша (удержание и короткое нажатие), разовый поиск, режим "Общий", "Новая сессия".
 Перехват клавиш, снимок окна, запись звука и скрытие от захвата здесь НЕ
 проверяются: это работает только на Windows.
 """
@@ -19,7 +19,8 @@ from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent
 tmp = Path(tempfile.mkdtemp(prefix="hint_smoke_"))
-for name in ("hint.py", "config.json", "task.txt", "system_prompt.txt", "knowledge.txt"):
+for name in ("hint.py", "config.json", "task.txt", "system_prompt.txt",
+             "system_prompt_general.txt", "knowledge.txt"):
     shutil.copy(SRC / name, tmp / name)
 (tmp / "script.txt").write_text("1. Проверить банк\n2. Настроить права\n3. Обновить\n",
                                 encoding="utf-8")
@@ -124,6 +125,8 @@ def step8():
 def step9():
     check("голос: расшифровка в запросе", "не проводится документ" in prompts[5][0])
     check("голос: строка Услышал", app.hints[-1].startswith("Услышал: не проводится"))
+    app.copy_btn.invoke()
+    check("копирование без строки Услышал", root.clipboard_get() == "Совет 6.")
     key("voice")
     root.after(100, lambda: key("voice_up"))
     root.after(500, step10)
@@ -151,6 +154,24 @@ def step12():
 
 def step13():
     check("после поиска повтор снимка не отправляется", len(prompts) == 8)
+    app.profile_btn.invoke()
+    check("общий режим: скрипт и пункты скрыты",
+          not app.script_btn.winfo_manager() and not app.step_box.winfo_manager())
+    key("capture")
+    root.after(200, lambda: idle(step14))
+
+
+def step14():
+    check("общий режим: в запросе нет задачи, пункта и истории 1С",
+          len(prompts) == 9 and "Задача клиента" not in prompts[8][0]
+          and "пункт" not in prompts[8][0] and "Предыдущие шаги" not in prompts[8][0])
+    if len(sys.argv) > 1:              # путь для снимка окна
+        from PIL import ImageGrab
+        root.update()
+        ImageGrab.grab().crop((0, 0, 700, 200)).save(sys.argv[1])
+    app.profile_btn.invoke()
+    check("возврат в 1С: скрипт и пункты на месте",
+          app.script_btn.winfo_manager() and app.step_box.winfo_manager())
     app.new_session()
     check("новая сессия", not app.hints and not app.history and app.cfg["script_step"] == 1)
     folder = app.tmpdir
@@ -172,4 +193,4 @@ for name, ok in checks:
     print(("[ OK ] " if ok else "[ !! ] ") + name)
 failed = [name for name, ok in checks if not ok]
 print("\nПроверок: %d, ошибок: %d" % (len(checks), len(failed)))
-sys.exit(1 if failed or len(checks) < 20 else 0)
+sys.exit(1 if failed or len(checks) < 24 else 0)

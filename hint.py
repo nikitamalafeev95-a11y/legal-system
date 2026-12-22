@@ -27,6 +27,8 @@ BASE = Path(__file__).resolve().parent
 CONFIG_FILE = BASE / "config.json"
 TASK_FILE = BASE / "task.txt"
 PROMPT_FILE = BASE / "system_prompt.txt"
+GENERAL_TASK_FILE = BASE / "task_general.txt"          # режим "Общий"
+GENERAL_PROMPT_FILE = BASE / "system_prompt_general.txt"
 SCRIPT_FILE = BASE / "script.txt"
 KNOWLEDGE_FILE = BASE / "knowledge.txt"
 LOG_FILE = BASE / "hint.log"
@@ -60,6 +62,7 @@ DEFAULTS = {
                                       # file - через файл и инструмент Read
     "script_step": 1,                 # текущий пункт скрипта (меняется кнопками)
     "off_script": False,              # режим "вне скрипта"
+    "profile": "1c",                  # 1c - помощник внедренца, general - общий
 }
 
 TASK_TEMPLATE = (
@@ -135,6 +138,22 @@ def write_task(text):
     TASK_FILE.write_text(text.strip() + "\n", encoding="utf-8")
 
 
+def is_general(cfg):
+    """Режим "Общий": без справочника 1С, скрипта и пунктов."""
+    return cfg.get("profile") == "general"
+
+
+def read_general_task():
+    """Контекст режима "Общий". Файла может не быть."""
+    if not GENERAL_TASK_FILE.exists():
+        return ""
+    return GENERAL_TASK_FILE.read_text(encoding="utf-8-sig").strip()
+
+
+def write_general_task(text):
+    GENERAL_TASK_FILE.write_text(text.strip() + "\n", encoding="utf-8")
+
+
 def read_script():
     """Скрипт встречи и прочие материалы по клиенту. Файла может не быть."""
     if not SCRIPT_FILE.exists():
@@ -192,11 +211,14 @@ def build_system(instructions, script, knowledge="", mode="direct"):
     return text + "\n"
 
 
-def write_system(path, mode="direct"):
-    Path(path).write_text(
-        build_system(PROMPT_FILE.read_text(encoding="utf-8-sig"), read_script(),
-                     read_knowledge(), mode),
-        encoding="utf-8")
+def write_system(path, mode="direct", general=False):
+    if general:
+        text = build_system(GENERAL_PROMPT_FILE.read_text(encoding="utf-8-sig"),
+                            "", "", mode)
+    else:
+        text = build_system(PROMPT_FILE.read_text(encoding="utf-8-sig"),
+                            read_script(), read_knowledge(), mode)
+    Path(path).write_text(text, encoding="utf-8")
 
 
 # ------------------------------------------------------- запрос и история
@@ -215,9 +237,13 @@ SEARCH_NOTE = (
 
 
 def build_prompt(task, history, question, step=None, off_script=False,
-                 with_shot=True, speech="", direct=True, search=False):
+                 with_shot=True, speech="", direct=True, search=False,
+                 general=False):
     """Текст запроса. step - (номер, текст) текущего пункта скрипта."""
-    parts = ["Задача клиента:\n" + (task or "(не заполнена)")]
+    if general:
+        parts = ["Контекст от пользователя:\n" + task] if task else []
+    else:
+        parts = ["Задача клиента:\n" + (task or "(не заполнена)")]
     if off_script:
         parts.append("Сейчас внедренец отклонился от скрипта: ситуация не "
                      "связана с его пунктами. Помоги с тем, что на экране, "
@@ -229,10 +255,11 @@ def build_prompt(task, history, question, step=None, off_script=False,
                  for i, (screen, advice) in enumerate(history, 1)]
         parts.append("Предыдущие шаги (от старых к новым):\n" + "\n".join(lines))
     if question:
-        parts.append("Вопрос внедренца%s: %s"
-                     % (" к снимку" if with_shot else "", question.strip()))
+        parts.append("Вопрос %s%s: %s"
+                     % ("пользователя" if general else "внедренца",
+                        " к снимку" if with_shot else "", question.strip()))
     if speech:
-        parts.append("Расшифровка записи со встречи, сделанной только что "
+        parts.append("Расшифровка записи звука, сделанной только что "
                      "(распознано автоматически, возможны ошибки в словах):\n"
                      + speech + "\nПо сказанному и по снимку подскажи решение.")
     if search:
@@ -250,18 +277,18 @@ def build_prompt(task, history, question, step=None, off_script=False,
     return "\n\n".join(parts)
 
 
-def parse_answer(text):
-    """Ответ модели -> (подсказка для окна, описание экрана для истории)."""
+def parse_answer(text, keep_format=False):
+    """Ответ модели -> (подсказка для окна, описание экрана для истории).
+    keep_format сохраняет отступы и пустые строки: в ответе может быть код."""
     advice, screen = [], ""
     for line in text.strip().splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        if line.upper().startswith("ЭКРАН:"):
-            screen = line[6:].strip()
-        else:
-            advice.append(line)
-    return "\n".join(advice), screen
+        if line.strip().upper().startswith("ЭКРАН:"):
+            screen = line.strip()[6:].strip()
+        elif keep_format:
+            advice.append(line.rstrip())
+        elif line.strip():
+            advice.append(line.strip())
+    return "\n".join(advice).strip(), screen
 
 
 def find_claude(cfg):
@@ -426,12 +453,12 @@ def ask(cfg, make_prompt, workdir, sysfile, png, mode, search=False):
     Возвращает (ответ, режим, который сработал)."""
     if mode == "direct":
         try:
-            write_system(sysfile, "direct")
+            write_system(sysfile, "direct", is_general(cfg))
             return ask_claude(cfg, make_prompt(True), workdir, sysfile, png,
                               "direct", search), "direct"
         except DirectUnsupported:
             logging.info("снимок в запросе не принят, перехожу на чтение файла")
-    write_system(sysfile, "file")
+    write_system(sysfile, "file", is_general(cfg))
     return ask_claude(cfg, make_prompt(False), workdir, sysfile, png, "file",
                       search), "file"
 
@@ -599,7 +626,8 @@ class Transcriber:
         def run(vad):
             segments, _info = self.model.transcribe(
                 audio, language=str(self.cfg["voice_language"]) or None,
-                initial_prompt=str(self.cfg["voice_hint"]) or None,
+                initial_prompt=(None if is_general(self.cfg)
+                                else str(self.cfg["voice_hint"]) or None),
                 condition_on_previous_text=False, vad_filter=vad)
             return " ".join(seg.text.strip() for seg in segments).strip()
 
@@ -843,7 +871,7 @@ class App:
         self.transcriber = Transcriber(cfg)
         self.hints = []                        # показанные подсказки, для листания
         self.hint_pos = -1
-        self.steps = parse_steps(read_script())
+        self.steps = []                        # заполняет refresh_steps
         self.busy = False
         self.dialog = None
         self.target_hwnd = None
@@ -864,8 +892,14 @@ class App:
 
         bar = tk.Frame(root, bg=BAR)
         bar.pack(fill="x")
-        self._button(bar, "Задача", self.edit_task).pack(side="left")
-        self._button(bar, "Скрипт", self.edit_script).pack(side="left")
+        self.bar, self.nav = bar, tk.Frame(root, bg=BG)
+        self.profile_btn = self._button(bar, "", self.switch_profile)
+        self.profile_btn.configure(fg="#7cc4ff")
+        self.profile_btn.pack(side="left")
+        self.task_btn = self._button(bar, "Задача", self.edit_task)
+        self.task_btn.pack(side="left")
+        self.script_btn = self._button(bar, "Скрипт", self.edit_script)
+        self.script_btn.pack(side="left")
         self._button(bar, "Новая сессия", self.new_session).pack(side="left")
         self._button(bar, "×", self.quit).pack(side="right")
         self._button(bar, "A+", lambda: self.change_font(1)).pack(side="right")
@@ -873,7 +907,7 @@ class App:
         self.model_btn = self._button(bar, str(cfg["model"]), self.switch_model)
         self.model_btn.pack(side="right")
 
-        nav = tk.Frame(root, bg=BG)
+        nav = self.nav
         nav.pack(fill="x")
         self.cap_lbl = self._caption(nav, "Подсказка")
         self.cap_lbl.pack(side="left", padx=(8, 0))
@@ -883,6 +917,8 @@ class App:
         self._button(nav, ">", lambda: self.page_hint(1), BG).pack(side="left")
         self.search_btn = self._button(nav, "Поиск", self.toggle_search, BG)
         self.search_btn.pack(side="left", padx=(6, 0))
+        self.copy_btn = self._button(nav, "Копировать", self.copy_hint, BG)
+        self.copy_btn.pack(side="left")
         self.step_box = tk.Frame(nav, bg=BG)   # виден, когда в скрипте есть пункты
         self.off_btn = self._button(self.step_box, "Вне скрипта",
                                     self.toggle_off_script, BG)
@@ -898,7 +934,7 @@ class App:
         self.label = tk.Label(root, bg=BG, fg=FG, justify="left", anchor="nw",
                               padx=10, pady=8)
         self.label.pack(fill="both", expand=True)
-        self.refresh_steps()
+        self.refresh_profile()
         for w in (bar, nav, self.step_text, self.label):
             w.bind("<ButtonPress-1>", self._drag_start)
             w.bind("<B1-Motion>", self._drag_move)
@@ -951,7 +987,9 @@ class App:
         win.attributes("-alpha", 1.0)
 
     def show(self, text):
-        width = int(self.cfg["window_width"])
+        self.root.update_idletasks()   # не уже, чем нужно строкам с кнопками
+        width = max(int(self.cfg["window_width"]), self.bar.winfo_reqwidth(),
+                    self.nav.winfo_reqwidth())
         self.label.configure(text=text, font=self._font(), wraplength=width - 20)
         self.root.update_idletasks()
         self.root.geometry("%dx%d+%d+%d" % (
@@ -974,6 +1012,30 @@ class App:
         self.model_btn.configure(text=self.cfg["model"])
         self.last_sig = None
 
+    def refresh_profile(self):
+        """Подписи и кнопки под текущий режим."""
+        general = is_general(self.cfg)
+        self.profile_btn.configure(text="Общий" if general else "1С")
+        self.task_btn.configure(text="Контекст" if general else "Задача")
+        if general:
+            self.script_btn.pack_forget()
+        else:
+            self.script_btn.pack(side="left", after=self.task_btn)
+        self.refresh_steps()
+
+    def switch_profile(self):
+        """1С <-> Общий. История очищается, чтобы шаги одного режима не
+        попадали в запросы другого. Прошлые подсказки остаются для листания."""
+        if self.busy or self.voice or self.dialog is not None:
+            return
+        self.cfg["profile"] = "1c" if is_general(self.cfg) else "general"
+        save_config(self.cfg)
+        self.history.clear()
+        self.last_sig, self.last_answer = None, ""
+        self.refresh_profile()
+        self.show("Режим: общий помощник. Справочник 1С и скрипт отключены."
+                  if is_general(self.cfg) else "Режим: помощник внедренца 1С.")
+
     def toggle_search(self):
         """Следующий запрос уйдёт с поиском в интернете (дольше и дороже),
         после него режим выключается сам."""
@@ -993,6 +1055,18 @@ class App:
         self.hint_lbl.configure(text="%d/%d" % (self.hint_pos + 1, len(self.hints)))
         self.show(self.hints[self.hint_pos])
 
+    def copy_hint(self):
+        """Подсказка на экране - в буфер обмена, без строки "Услышал"."""
+        if not self.hints:
+            return
+        text = self.hints[self.hint_pos]
+        if text.startswith("Услышал: "):
+            text = text.partition("\n\n")[2]
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.copy_btn.configure(text="Скопировано")
+        self.root.after(1200, lambda: self.copy_btn.configure(text="Копировать"))
+
     def add_hint(self, text):
         self.hints.append(text)
         del self.hints[:-50]                   # в памяти не больше 50 подсказок
@@ -1009,7 +1083,7 @@ class App:
 
     def refresh_steps(self):
         """Обновляет строку пункта после смены пункта или правки скрипта."""
-        self.steps = parse_steps(read_script())
+        self.steps = [] if is_general(self.cfg) else parse_steps(read_script())
         if not self.steps:
             self.step_box.pack_forget()
             self.step_text.pack_forget()
@@ -1220,8 +1294,11 @@ class App:
                 self._show_hint()
             return
         self.busy = True
-        task, history = read_task(), list(self.history)
-        step, off = self.current_step(), bool(self.cfg["off_script"])
+        general = is_general(self.cfg)
+        task = read_general_task() if general else read_task()
+        history = list(self.history)
+        step = self.current_step()
+        off = bool(self.cfg["off_script"]) and not general
         search = self.search_once
         if search:                     # режим разовый
             self.toggle_search()
@@ -1229,7 +1306,8 @@ class App:
         def make_prompt(direct):
             return build_prompt(task, history, question, step=step,
                                 off_script=off, with_shot=im is not None,
-                                speech=speech, direct=direct, search=search)
+                                speech=speech, direct=direct, search=search,
+                                general=general)
 
         threading.Thread(target=self._worker,
                          args=(im, make_prompt, sig, question, speech, search),
@@ -1257,7 +1335,7 @@ class App:
 
     def on_answer(self, text, sig, question, speech=""):
         self.busy = False
-        advice, screen = parse_answer(text)
+        advice, screen = parse_answer(text, is_general(self.cfg))
         advice = advice or text.strip()
         if sig is None:                        # вопрос без снимка
             screen = "без снимка, вопрос: " + question
@@ -1359,6 +1437,11 @@ class App:
         self._place_popup(win, entry)
 
     def edit_task(self):
+        if is_general(self.cfg):
+            self._editor("Контекст: чем вы заняты, что учитывать (можно пусто)",
+                         read_general_task, write_general_task, 60, 10,
+                         "Контекст сохранён.")
+            return
         self._editor("Задача клиента (подставляется в каждый запрос)",
                      read_task, write_task, 60, 10, "Задача сохранена.")
 
@@ -1473,7 +1556,9 @@ def check():
     except HintError as e:
         line(False, str(e))
         return 1
-    line(PROMPT_FILE.exists(), "system_prompt.txt на месте")
+    line(PROMPT_FILE.exists() and GENERAL_PROMPT_FILE.exists(),
+         "system_prompt.txt и system_prompt_general.txt на месте")
+    cfg["profile"] = "1c"      # тестовый запрос - всегда в режиме 1С
     print("[ i  ] справочник knowledge.txt: %d знаков, скрипт script.txt: %d знаков"
           % (len(read_knowledge()), len(read_script())))
     if os.environ.get("ANTHROPIC_API_KEY"):
@@ -1568,8 +1653,9 @@ def main():
         for name in ("key_capture", "key_ask", "key_voice"):
             parse_key(cfg[name])
         read_task()
-        if not PROMPT_FILE.exists():
-            raise HintError("Нет файла system_prompt.txt рядом с программой.")
+        for path in (PROMPT_FILE, GENERAL_PROMPT_FILE):
+            if not path.exists():
+                raise HintError("Нет файла %s рядом с программой." % path.name)
         App(cfg).run()
     except Exception as e:
         logging.info("запуск: ошибка %s", type(e).__name__)
