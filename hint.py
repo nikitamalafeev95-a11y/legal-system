@@ -438,6 +438,11 @@ def ask_claude(cfg, prompt, workdir, sysfile, png=None, mode="direct",
     result = str(data.get("result") or "").strip()
     if data.get("is_error") or proc.returncode != 0 or not result:
         low = result.lower()
+        # Раньше проверки входа: при отказе по сети Claude Code тоже советует /login
+        if any(mark in low for mark in (
+                "request not allowed", "not available in your", "unable to connect",
+                "connection error", "econnrefused", "enotfound", "fetch failed")):
+            raise HintError("Claude недоступен из этой сети. Проверьте интернет.")
         if "login" in low or "authenticat" in low or "api key" in low:
             raise HintError("Нет входа в Claude Code. Откройте терминал, "
                             "запустите claude и выполните /login.")
@@ -612,7 +617,9 @@ class Transcriber:
                 except ImportError:
                     raise HintError(VOICE_INSTALL)
                 try:
-                    self.model = WhisperModel(str(self.cfg["whisper_model"]),
+                    name = str(self.cfg["whisper_model"])
+                    local = BASE / "models" / name      # версия на флешке
+                    self.model = WhisperModel(str(local) if local.exists() else name,
                                               device="cpu", compute_type="int8")
                 except Exception as e:
                     raise HintError("Не удалось загрузить модель распознавания "

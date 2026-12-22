@@ -223,6 +223,47 @@ class CoreTest(unittest.TestCase):
         self.assertIn("Вопрос пользователя к снимку: как?", p)
         self.assertIn("учу SQL", hint.build_prompt("учу SQL", [], "", general=True))
 
+    def test_portable_build_parts(self):
+        import json
+        import tempfile
+        import portable
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "Hint"
+            target.mkdir()
+            (target / "чужое.txt").write_text("x", encoding="utf-8")
+            with self.assertRaises(hint.HintError):       # чужая папка цела
+                portable.prepare_target(target)
+            self.assertTrue((target / "чужое.txt").exists())
+            (target / "чужое.txt").unlink()
+            for _ in range(2):                            # и повторная сборка
+                portable.prepare_target(target)
+                portable.copy_app(hint.BASE, target)
+            names = {f.name for f in (target / "app").iterdir()}
+            self.assertEqual(names, set(portable.APP_FILES) | {"task.txt"})
+            self.assertEqual((target / "app" / "task.txt")
+                             .read_text(encoding="utf-8"), hint.TASK_TEMPLATE)
+            cfg = json.loads((target / "app" / "config.json")
+                             .read_text(encoding="utf-8"))
+            self.assertEqual(cfg["claude_path"], "")
+            self.assertIn(b"portable.py\" run\r\n",
+                          (target / "start.bat").read_bytes())
+
+    def test_portable_session(self):
+        import os
+        import tempfile
+        from unittest import mock
+        import portable
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(
+                os.environ, {"ANTHROPIC_API_KEY": "x", "CLAUDE_CODE_OAUTH_TOKEN": "y"}):
+            root = Path(d)
+            env = portable.session_env(root)
+            self.assertNotIn("ANTHROPIC_API_KEY", env)
+            self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+            self.assertTrue(env["CLAUDE_CONFIG_DIR"].startswith(d))
+            self.assertTrue(env["PATH"].startswith(str(root / "claude")))
+            self.assertTrue(portable.wipe(root))
+            self.assertFalse((root / "session").exists())
+
     def test_child_env_has_no_api_key(self):
         import os
         os.environ["ANTHROPIC_API_KEY"] = "x"
