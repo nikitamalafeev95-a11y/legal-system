@@ -14,6 +14,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import wave
 from pathlib import Path
 
@@ -36,12 +37,17 @@ os.environ["HINT_TEST_AUDIO"] = str(tmp / "a.wav")
 sys.path.insert(0, str(tmp))
 import hint  # noqa: E402
 
-prompts = []
+prompts, slow = [], []
 
 
 def fake_claude(cfg, prompt, workdir, sysfile, png=None, mode="direct",
-                search=False):
+                search=False, on_text=None):
     prompts.append((prompt, cfg["model"], bool(png), search))
+    if slow:                           # ответ приходит по частям
+        on_text("Первая строка\nЭКР")
+        time.sleep(0.8)
+        on_text("Первая строка\nвторая")
+        time.sleep(0.4)
     return "Совет %d.\nЭКРАН: тестовый экран" % len(prompts)
 
 
@@ -172,6 +178,41 @@ def step14():
     app.profile_btn.invoke()
     check("возврат в 1С: скрипт и пункты на месте",
           app.script_btn.winfo_manager() and app.step_box.winfo_manager())
+    slow.append(1)
+    key("capture")
+    root.after(500, step15)
+
+
+def step15():
+    check("ответ виден, пока пишется, без служебной строки",
+          app.busy and app.label.cget("text") == "Первая строка")
+    app.copy_btn.invoke()
+    check("копируется то, что на экране", root.clipboard_get() == "Первая строка")
+    app.page_hint(-1)
+    page = app.label.cget("text")
+    root.after(500, lambda: step16(page))
+
+
+def step16(page):
+    check("листание не перебивается", app.busy and app.label.cget("text") == page)
+    idle(step17)
+
+
+def step17():
+    check("готовый ответ заменил части", app.label.cget("text") == "Совет 10.")
+    app.last_sig = None
+    key("capture")
+    root.after(400, step18)
+
+
+def step18():
+    app.new_session()
+    root.after(200, lambda: idle(step19))
+
+
+def step19():
+    check("ответ на прошлый вопрос не попал в новую сессию",
+          len(prompts) == 11 and not app.history and not app.hints)
     app.new_session()
     check("новая сессия", not app.hints and not app.history and app.cfg["script_step"] == 1)
     folder = app.tmpdir
@@ -193,4 +234,4 @@ for name, ok in checks:
     print(("[ OK ] " if ok else "[ !! ] ") + name)
 failed = [name for name, ok in checks if not ok]
 print("\nПроверок: %d, ошибок: %d" % (len(checks), len(failed)))
-sys.exit(1 if failed or len(checks) < 24 else 0)
+sys.exit(1 if failed or len(checks) < 29 else 0)

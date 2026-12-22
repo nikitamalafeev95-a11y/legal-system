@@ -291,6 +291,20 @@ def parse_answer(text, keep_format=False):
     return "\n".join(advice).strip(), screen
 
 
+def heard(speech, advice):
+    """Ответ на записанную речь начинается с того, что услышала программа."""
+    return ("Услышал: %s\n\n%s" % (short(speech, 400), advice)) if speech else advice
+
+
+def partial_view(text, keep_format=False):
+    """Недописанный ответ для окна: без служебной строки, даже начатой."""
+    advice = parse_answer(text, keep_format)[0]
+    head, _, last = advice.rpartition("\n")
+    if last.strip() and "ЭКРАН:".startswith(last.strip().upper()):
+        advice = head
+    return advice.strip()
+
+
 def find_claude(cfg):
     path = str(cfg.get("claude_path") or "").strip()
     if path:
@@ -359,7 +373,8 @@ def build_command(cfg, exe, workdir, sysfile, mode="direct", search=False):
                   "--max-turns", "3"] if search
                  else ["--tools", "", "--max-turns", "1"])
         return cmd + tools + ["--input-format", "stream-json",
-                              "--output-format", "stream-json", "--verbose"]
+                              "--output-format", "stream-json", "--verbose",
+                              "--include-partial-messages"]
     if search:
         return cmd + ["--tools", "Read,WebSearch", "--allowedTools",
                       *shot_rules(workdir), "WebSearch",
@@ -387,8 +402,72 @@ def child_env():
     return env
 
 
+def run_claude(cmd, stdin, cwd, timeout, on_text=None):
+    """Запускает Claude Code и читает вывод построчно. on_text получает весь
+    накопленный текст ответа по мере его написания (не чаще раза в 0,15 с).
+    Возвращает (код возврата, вывод, ошибки)."""
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        encoding="utf-8", errors="replace", cwd=str(cwd), env=child_env(),
+        creationflags=0x08000000 if IS_WIN else 0)      # CREATE_NO_WINDOW
+    expired = threading.Event()
+
+    def stop():
+        expired.set()
+        proc.kill()
+
+    def feed():
+        try:
+            proc.stdin.write(stdin)
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass                       # процесс завершился раньше
+
+    errors, lines, text, shown = [], [], "", 0.0
+    timer = threading.Timer(timeout, stop)
+    timer.daemon = True
+    # Отдельные потоки, чтобы ни один из каналов не переполнился.
+    helpers = [threading.Thread(target=feed, daemon=True),
+               threading.Thread(target=lambda: errors.append(proc.stderr.read()),
+                                daemon=True)]
+    try:
+        timer.start()
+        for t in helpers:
+            t.start()
+        for raw in proc.stdout:
+            if not raw.startswith('{"type":"stream_event"'):
+                lines.append(raw)
+                continue
+            if on_text is None:
+                continue
+            try:
+                event = json.loads(raw)["event"]
+                if event["type"] == "message_start":
+                    text = ""          # новое обращение, например после поиска
+                delta = event.get("delta") or {}
+                if delta.get("type") == "text_delta":
+                    text += delta["text"]
+                    if time.time() - shown >= 0.15:
+                        shown = time.time()
+                        on_text(text)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue               # показ по частям необязателен
+        code = proc.wait()
+        for t in helpers:
+            t.join(2)
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+    if expired.is_set():
+        raise subprocess.TimeoutExpired(cmd[0], timeout)
+    return code, "".join(lines), "".join(errors)
+
+
 def ask_claude(cfg, prompt, workdir, sysfile, png=None, mode="direct",
-               search=False):
+               search=False, on_text=None):
     """Отправляет запрос, возвращает текст ответа. png - снимок (байты PNG) или
     None. Системная часть лежит в файле sysfile (вне workdir)."""
     exe = find_claude(cfg)
@@ -400,11 +479,9 @@ def ask_claude(cfg, prompt, workdir, sysfile, png=None, mode="direct",
             stdin = prompt
             if png:
                 shot.write_bytes(png)
-        proc = subprocess.run(
-            build_command(cfg, exe, workdir, sysfile, mode, search), input=stdin,
-            capture_output=True, encoding="utf-8", errors="replace",
-            cwd=str(workdir), env=child_env(), timeout=float(cfg["timeout_sec"]),
-            creationflags=0x08000000 if IS_WIN else 0)  # CREATE_NO_WINDOW
+        code, stdout, stderr = run_claude(
+            build_command(cfg, exe, workdir, sysfile, mode, search), stdin,
+            workdir, float(cfg["timeout_sec"]), on_text)
     except subprocess.TimeoutExpired:
         raise HintError("Нет ответа за %s с. Нажмите клавишу ещё раз."
                         % cfg["timeout_sec"])
@@ -416,7 +493,7 @@ def ask_claude(cfg, prompt, workdir, sysfile, png=None, mode="direct",
         except OSError:
             pass
 
-    out = (proc.stdout or "").strip()
+    out = stdout.strip()
     data = None
     for chunk in out.splitlines()[::-1] + [out]:
         try:
@@ -428,7 +505,7 @@ def ask_claude(cfg, prompt, workdir, sysfile, png=None, mode="direct",
             data = parsed
             break
     if data is None:
-        msg = short(proc.stderr or out or "пустой ответ", 300)
+        msg = short(stderr or out or "пустой ответ", 300)
         if mode == "direct":
             raise DirectUnsupported("Claude Code вернул ошибку: " + msg)
         raise HintError("Claude Code вернул ошибку: " + msg)
@@ -436,7 +513,7 @@ def ask_claude(cfg, prompt, workdir, sysfile, png=None, mode="direct",
         raise HintError("Claude Code не смог прочитать снимок: доступ к файлу "
                         "отклонён. Сообщите разработчику.")
     result = str(data.get("result") or "").strip()
-    if data.get("is_error") or proc.returncode != 0 or not result:
+    if data.get("is_error") or code != 0 or not result:
         low = result.lower()
         # Раньше проверки входа: при отказе по сети Claude Code тоже советует /login
         if any(mark in low for mark in (
@@ -453,14 +530,15 @@ def ask_claude(cfg, prompt, workdir, sysfile, png=None, mode="direct",
     return result
 
 
-def ask(cfg, make_prompt, workdir, sysfile, png, mode, search=False):
+def ask(cfg, make_prompt, workdir, sysfile, png, mode, search=False,
+        on_text=None):
     """Запрос с запасным способом. make_prompt(direct) строит текст запроса.
     Возвращает (ответ, режим, который сработал)."""
     if mode == "direct":
         try:
             write_system(sysfile, "direct", is_general(cfg))
             return ask_claude(cfg, make_prompt(True), workdir, sysfile, png,
-                              "direct", search), "direct"
+                              "direct", search, on_text), "direct"
         except DirectUnsupported:
             logging.info("снимок в запросе не принят, перехожу на чтение файла")
     write_system(sysfile, "file", is_general(cfg))
@@ -879,6 +957,9 @@ class App:
         self.hints = []                        # показанные подсказки, для листания
         self.hint_pos = -1
         self.steps = []                        # заполняет refresh_steps
+        self.request = 0                       # номер запроса, ответ на старый не нужен
+        self.live = False                      # показывать ли ответ по мере написания
+        self.partial = ""                      # недописанный ответ на экране
         self.busy = False
         self.dialog = None
         self.target_hwnd = None
@@ -1055,6 +1136,7 @@ class App:
     def page_hint(self, step):
         if not self.hints:
             return
+        self.live, self.partial = False, ""    # листают - не перебивать
         self.hint_pos = min(len(self.hints) - 1, max(0, self.hint_pos + step))
         self._show_hint()
 
@@ -1064,9 +1146,9 @@ class App:
 
     def copy_hint(self):
         """Подсказка на экране - в буфер обмена, без строки "Услышал"."""
-        if not self.hints:
+        if not self.partial and not self.hints:
             return
-        text = self.hints[self.hint_pos]
+        text = self.partial or self.hints[self.hint_pos]
         if text.startswith("Услышал: "):
             text = text.partition("\n\n")[2]
         self.root.clipboard_clear()
@@ -1164,6 +1246,8 @@ class App:
                 event = self.events.get_nowait()
                 if event[0] == "key":
                     self.on_key(event[1], event[2])
+                elif event[0] == "partial":
+                    self.on_partial(*event[1:])
                 elif event[0] == "answer":
                     self.on_answer(*event[1:])
                 elif event[0] == "voice":
@@ -1172,7 +1256,7 @@ class App:
                 elif event[0] == "status":
                     self.show(event[1])
                 elif event[0] == "error":
-                    self.busy = False
+                    self.busy, self.partial = False, ""
                     self.show(event[1])
         except queue.Empty:
             pass
@@ -1301,6 +1385,8 @@ class App:
                 self._show_hint()
             return
         self.busy = True
+        self.request += 1
+        self.live, self.partial = True, ""
         general = is_general(self.cfg)
         task = read_general_task() if general else read_task()
         history = list(self.history)
@@ -1317,10 +1403,12 @@ class App:
                                 general=general)
 
         threading.Thread(target=self._worker,
-                         args=(im, make_prompt, sig, question, speech, search),
+                         args=(self.request, im, make_prompt, sig, question,
+                               speech, search),
                          daemon=True).start()
 
-    def _worker(self, im, make_prompt, sig, question, speech, search=False):
+    def _worker(self, request, im, make_prompt, sig, question, speech,
+                search=False):
         started = time.time()
         kind = "запрос" if im is not None else "вопрос без снимка"
         if search:
@@ -1329,9 +1417,10 @@ class App:
             png = to_png(im) if im is not None else None
             text, self.image_mode = ask(self.cfg, make_prompt, self.workdir,
                                         self.sysfile, png, self.image_mode,
-                                        search)
+                                        search, lambda part: self.events.put(
+                                            ("partial", request, part, speech)))
             logging.info("%s: ответ за %.1f с", kind, time.time() - started)
-            self.events.put(("answer", text, sig, question, speech))
+            self.events.put(("answer", request, text, sig, question, speech))
         except HintError as e:
             logging.info("%s: ошибка за %.1f с", kind, time.time() - started)
             self.events.put(("error", str(e)))
@@ -1340,8 +1429,19 @@ class App:
                          kind, type(e).__name__, time.time() - started)
             self.events.put(("error", "Сбой программы: %s" % type(e).__name__))
 
-    def on_answer(self, text, sig, question, speech=""):
-        self.busy = False
+    def on_partial(self, request, text, speech):
+        """Ответ ещё пишется: показать то, что уже есть."""
+        if request != self.request or not self.live:
+            return
+        advice = partial_view(text, is_general(self.cfg))
+        if advice:
+            self.partial = heard(speech, advice)
+            self.show(self.partial)
+
+    def on_answer(self, request, text, sig, question, speech=""):
+        self.busy, self.partial = False, ""
+        if request != self.request:            # уже начата новая сессия
+            return
         advice, screen = parse_answer(text, is_general(self.cfg))
         advice = advice or text.strip()
         if sig is None:                        # вопрос без снимка
@@ -1351,12 +1451,11 @@ class App:
         if self.history.maxlen:
             self.history.append((short(screen or "не описан", 150),
                                  short(advice, 220)))
-        if speech:
-            self.add_hint("Услышал: %s\n\n%s" % (short(speech, 400), advice))
-        else:
-            self.add_hint(advice)
+        self.add_hint(heard(speech, advice))
 
     def new_session(self):
+        self.partial = ""
+        self.request += 1              # ответ на прошлый вопрос не показывать
         self.history.clear()
         self.last_sig, self.last_answer = None, ""
         self.hints, self.hint_pos = [], -1

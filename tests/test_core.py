@@ -264,6 +264,80 @@ class CoreTest(unittest.TestCase):
             self.assertTrue(portable.wipe(root))
             self.assertFalse((root / "session").exists())
 
+    def test_partial_view(self):
+        self.assertEqual(hint.partial_view("Нажмите ОК\n\nЭКР"), "Нажмите ОК")
+        self.assertEqual(hint.partial_view("Нажмите ОК\nЭКРАН: окно"), "Нажмите ОК")
+        self.assertEqual(hint.partial_view("Экр"), "")
+        self.assertEqual(hint.partial_view("def f():\n    x", True), "def f():\n    x")
+
+    def test_run_claude(self):
+        import subprocess
+        fake = r"""
+import json, sys, time
+say = lambda o: print(json.dumps(o, separators=(",", ":")), flush=True)
+part = lambda t: say({"type": "stream_event", "event": {
+    "type": "content_block_delta", "delta": {"type": "text_delta", "text": t}}})
+sys.stderr.write("e" * 300000)
+size = len(sys.stdin.read())
+part("search"); time.sleep(.2)
+say({"type": "stream_event", "event": {"type": "message_start"}})
+part("one "); time.sleep(.2); part("two")
+if sys.argv[1] == "hang": time.sleep(30)
+say({"type": "result", "result": "size %d" % size})
+"""
+        seen = []
+        code, out, err = hint.run_claude([sys.executable, "-c", fake, "ok"],
+                                         "x" * 3000000, ".", 20, seen.append)
+        self.assertEqual((code, len(err)), (0, 300000))
+        self.assertIn("size 3000000", out)
+        self.assertNotIn("stream_event", out)
+        self.assertEqual(seen, ["search", "one ", "one two"])
+        with self.assertRaises(subprocess.TimeoutExpired):
+            hint.run_claude([sys.executable, "-c", fake, "hang"], "", ".", 1.5)
+
+    def test_update(self):
+        import io
+        import tempfile
+        import zipfile
+        import update
+
+        def archive(version, **over):
+            files = {"hint.py": "a=1", "config.json": "{}", "run.bat": "r",
+                     "task.txt": "шаблон", "knowledge.txt": "k1",
+                     "system_prompt.txt": "p1", "system_prompt_general.txt": "g1"}
+            files.update({k.replace("__", "."): v for k, v in over.items()})
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                for name, body in files.items():
+                    z.writestr("top/" + name, body)
+                z.comment = version.encode()
+            return update.read_archive(buf.getvalue())
+
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            read = lambda n: (base / n).read_text(encoding="utf-8")
+            update.apply(base, *archive("v1"))
+            self.assertEqual(update.apply(base, *archive("v1")), ([], [], []))
+            (base / "task.txt").write_text("мой клиент", encoding="utf-8")
+            (base / "config.json").write_text('{"model":"opus"}', encoding="utf-8")
+            (base / "knowledge.txt").write_text("k1 + моё", encoding="utf-8")
+            (base / "system_prompt.txt").write_bytes(b"p1")
+            changed, kept, failed = update.apply(base, *archive(
+                "v2", hint__py="a=2", knowledge__txt="k2", system_prompt__txt="p2",
+                task__txt="другой шаблон", config__json='{"x":1}'))
+            self.assertEqual(sorted(changed), ["hint.py", "system_prompt.txt"])
+            self.assertEqual(kept, [("knowledge.txt", "knowledge.new.txt")])
+            self.assertEqual(failed, [])
+            self.assertEqual(read("task.txt"), "мой клиент")
+            self.assertEqual(read("config.json"), '{"model":"opus"}')
+            self.assertEqual(read("knowledge.txt"), "k1 + моё")
+            self.assertEqual(read("knowledge.new.txt"), "k2")
+            self.assertEqual(read("backup/hint.py"), "a=1")
+            with self.assertRaises(update.UpdateError):
+                archive("v3", hint__py="def (")
+        with self.assertRaises(update.UpdateError):
+            update.read_archive(b"not a zip")
+
     def test_child_env_has_no_api_key(self):
         import os
         os.environ["ANTHROPIC_API_KEY"] = "x"

@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 script.txt
 task_general.txt
+update_state.json
+backup/
+*.new.txt
